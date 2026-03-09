@@ -71,24 +71,40 @@ def _get_gpu_stats():
 
 
 def _get_vram_temp():
-    """Get GDDR6 memory junction temperature via gddr6 tool."""
+    """Get GDDR6 memory junction temperature via gddr6 tool.
+
+    gddr6 runs in a continuous loop, so we start it, read the first
+    temperature value from its output, then kill it.
+    """
     if not os.path.isfile(GDDR6_BIN):
         return None
     try:
-        out = subprocess.check_output(
+        proc = subprocess.Popen(
             ["sudo", "-n", GDDR6_BIN],
-            text=True,
-            timeout=3,
+            stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            text=True,
         )
-        # Parse temperature from output (typically "XX °C" or just a number)
-        match = re.search(r"(\d+)\s*[°]?C", out)
-        if match:
-            return int(match.group(1))
-        # Try just a plain number
-        match = re.search(r"(\d+)", out)
-        if match:
-            return int(match.group(1))
+        # Read output until we get a temperature match
+        buf = ""
+        import select
+        import time
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([proc.stdout], [], [], 0.5)
+            if ready:
+                chunk = proc.stdout.read(512)
+                if not chunk:
+                    break
+                buf += chunk
+                # Format: "VRAM Temps: |  86°C |"
+                match = re.search(r"(\d+)\s*°C", buf)
+                if match:
+                    proc.kill()
+                    proc.wait()
+                    return int(match.group(1))
+        proc.kill()
+        proc.wait()
     except Exception:
         pass
     return None
