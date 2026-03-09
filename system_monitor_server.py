@@ -1,9 +1,12 @@
 """Backend API for system monitoring stats."""
 
 import asyncio
+import atexit
 import os
 import re
+import select
 import subprocess
+import threading
 
 import psutil
 from aiohttp import web
@@ -70,56 +73,85 @@ def _get_gpu_stats():
         return {}
 
 
-def _get_vram_temp():
-    """Get GDDR6 memory junction temperature via gddr6 tool.
+class Gddr6Monitor:
+    """Persistent background monitor for GDDR6 memory junction temperature.
 
-    gddr6 runs in a continuous loop, so we start it, read the first
-    temperature value from its output, then kill it.
+    Keeps a single gddr6 process running and continuously parses its output
+    to maintain an up-to-date temperature reading.
     """
-    if not os.path.isfile(GDDR6_BIN):
-        return None
-    try:
-        proc = subprocess.Popen(
-            ["sudo", "-n", GDDR6_BIN],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
-        # Read output until we get a temperature match
-        buf = ""
-        import select
-        import time
-        deadline = time.monotonic() + 3
-        while time.monotonic() < deadline:
-            ready, _, _ = select.select([proc.stdout], [], [], 0.5)
-            if ready:
-                chunk = proc.stdout.read(512)
-                if not chunk:
-                    break
-                buf += chunk
-                # Format: "VRAM Temps: |  86°C |"
-                match = re.search(r"(\d+)\s*°C", buf)
-                if match:
-                    proc.kill()
-                    proc.wait()
-                    return int(match.group(1))
-        proc.kill()
-        proc.wait()
-    except Exception:
-        pass
-    return None
+
+    def __init__(self):
+        self._temp = None
+        self._proc = None
+        self._thread = None
+        self._stop = threading.Event()
+
+    def start(self):
+        if not os.path.isfile(GDDR6_BIN):
+            return
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        atexit.register(self.stop)
+
+    def stop(self):
+        self._stop.set()
+        if self._proc and self._proc.poll() is None:
+            self._proc.kill()
+            self._proc.wait()
+
+    def _run(self):
+        while not self._stop.is_set():
+            try:
+                self._proc = subprocess.Popen(
+                    ["sudo", "-n", GDDR6_BIN],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                )
+                buf = ""
+                while not self._stop.is_set():
+                    ready, _, _ = select.select([self._proc.stdout], [], [], 1.0)
+                    if ready:
+                        chunk = self._proc.stdout.read(512)
+                        if not chunk:
+                            break
+                        buf += chunk
+                        # Parse all temps, keep the last one
+                        matches = re.findall(r"(\d+)\s*°C", buf)
+                        if matches:
+                            self._temp = int(matches[-1])
+                            # Keep only the tail to avoid unbounded growth
+                            buf = buf[-64:]
+            except Exception:
+                pass
+            finally:
+                if self._proc and self._proc.poll() is None:
+                    self._proc.kill()
+                    self._proc.wait()
+            # If process died, restart after a short delay
+            if not self._stop.is_set():
+                self._stop.wait(5)
+
+    @property
+    def temperature(self):
+        return self._temp
+
+
+# Start the persistent monitor
+_gddr6_monitor = Gddr6Monitor()
+_gddr6_monitor.start()
 
 
 @PromptServer.instance.routes.get("/system-monitor/stats")
 async def get_system_stats(request):
     loop = asyncio.get_event_loop()
-    cpu_stats, gpu_stats, vram_temp = await asyncio.gather(
+    cpu_stats, gpu_stats = await asyncio.gather(
         loop.run_in_executor(None, _get_cpu_stats),
         loop.run_in_executor(None, _get_gpu_stats),
-        loop.run_in_executor(None, _get_vram_temp),
     )
 
     result = {**cpu_stats, **gpu_stats}
+    vram_temp = _gddr6_monitor.temperature
     if vram_temp is not None:
         result["vram_temp"] = vram_temp
 
